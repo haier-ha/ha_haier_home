@@ -58,7 +58,10 @@ def _push(coordinator: HaierCoordinator, device: HaierDevice, **values: str) -> 
     }
     coordinator._on_message(
         "GenMsgDown",
-        {"businType": "DigitalModelHA", "data": base64.b64encode(json.dumps(data).encode()).decode()},
+        {
+            "businType": "DigitalModelHA",
+            "data": base64.b64encode(json.dumps(data).encode()).decode(),
+        },
     )
 
 
@@ -90,7 +93,9 @@ async def test_missing_push_reads_actual_power_and_metadata():
             {"name": "operationMode", "value": "4", "writable": False},
         ],
     ]
-    assert await coordinator._send_now(device.device_id, {"onOffStatus": "true", "operationMode": "4"})
+    assert await coordinator._send_now(
+        device.device_id, {"onOffStatus": "true", "operationMode": "4"}
+    )
     await coordinator._command_readbacks[device.device_id].task
     assert device.get_value("onOffStatus") == "true"
     assert device.get_value("operationMode") == "4"
@@ -109,7 +114,9 @@ async def test_matching_push_avoids_http():
     """Both expected values may be confirmed by separate push messages."""
     device = _device()
     coordinator = _coordinator(device)
-    assert await coordinator._send_now(device.device_id, {"onOffStatus": "true", "operationMode": "4"})
+    assert await coordinator._send_now(
+        device.device_id, {"onOffStatus": "true", "operationMode": "4"}
+    )
     task = coordinator._command_readbacks[device.device_id].task
     _push(coordinator, device, onOffStatus="true")
     assert device.device_id in coordinator._command_readbacks
@@ -174,7 +181,9 @@ async def test_new_command_supersedes_in_flight_read():
         return [{"name": "onOffStatus", "value": "false"}]
 
     coordinator._http_client.get_device_digital_model.side_effect = late_on
-    assert await coordinator._send_now(device.device_id, {"onOffStatus": "true", "operationMode": "4"})
+    assert await coordinator._send_now(
+        device.device_id, {"onOffStatus": "true", "operationMode": "4"}
+    )
     old_task = coordinator._command_readbacks[device.device_id].task
     await asyncio.wait_for(started.wait(), timeout=1)
     coordinator._http_client.get_device_digital_model.side_effect = off
@@ -200,11 +209,16 @@ async def test_newer_push_invalidates_in_flight_snapshot():
         if calls == 1:
             started.set()
             await release.wait()
-            return [{"name": "onOffStatus", "value": "true"}, {"name": "operationMode", "value": "4"}]
+            return [
+                {"name": "onOffStatus", "value": "true"},
+                {"name": "operationMode", "value": "4"},
+            ]
         return [{"name": "onOffStatus", "value": "true"}, {"name": "operationMode", "value": "1"}]
 
     coordinator._http_client.get_device_digital_model.side_effect = get_model
-    assert await coordinator._send_now(device.device_id, {"onOffStatus": "true", "operationMode": "4"})
+    assert await coordinator._send_now(
+        device.device_id, {"onOffStatus": "true", "operationMode": "4"}
+    )
     task = coordinator._command_readbacks[device.device_id].task
     await asyncio.wait_for(started.wait(), timeout=1)
     _push(coordinator, device, onOffStatus="true", operationMode="1")
