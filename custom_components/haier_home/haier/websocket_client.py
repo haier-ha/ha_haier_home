@@ -219,13 +219,20 @@ class HaierWebSocketClient:
             msg: The received WebSocket message.
         """
 
-        msg_str = str(msg.data) if msg.data is not None else ""
         try:
-            data = json.loads(msg_str)
+            data = json.loads(msg.data)
+            if not isinstance(data, dict):
+                _LOGGER.warning("Ignoring non-object WebSocket message")
+                return
+            if isinstance(msg.data, bytes):
+                _LOGGER.debug("Received binary JSON WebSocket message")
             topic = data.get("topic", "")
             content = data.get("content", {})
 
             if topic == "HeartBeatAck":
+                if not isinstance(content, dict):
+                    _LOGGER.warning("Ignoring malformed HeartBeatAck")
+                    return
                 sn = content.get("sn", "")
                 self._last_ack_time = time.monotonic()
                 if self._heartbeat_pending_sn == sn:
@@ -243,8 +250,8 @@ class HaierWebSocketClient:
                     self.message_callback(topic, content)
                 except Exception:
                     _LOGGER.exception("Error in message callback")
-        except json.JSONDecodeError:
-            _LOGGER.warning("Cannot parse JSON: %s", msg_str[:100])
+        except ValueError, RecursionError:
+            _LOGGER.warning("Cannot parse WebSocket JSON message")
 
     async def _heartbeat_loop(self) -> None:
         """Heartbeat loop."""
@@ -305,7 +312,7 @@ class HaierWebSocketClient:
 
                 msg_count += 1
 
-                if msg.type == aiohttp.WSMsgType.TEXT:
+                if msg.type in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
                     await self._handle_message(msg)
                 elif msg.type == aiohttp.WSMsgType.CLOSE:
                     _LOGGER.warning(
