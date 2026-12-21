@@ -16,7 +16,6 @@ import json
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -38,42 +37,6 @@ from .utils import mask_token
 from .websocket_client import HaierWebSocketClient
 
 _LOGGER = logging.getLogger(__name__)
-
-# Give the normal WebSocket push time to arrive, then make at most two reads.
-_COMMAND_READBACK_DELAYS = (2, 5)
-_POWER_MODE_ATTRIBUTES = frozenset({"onOffStatus", "operationMode"})
-
-
-def _command_value(name: str, value: object) -> str:
-    """Normalize returned power values without changing the command wire format."""
-    normalized = str(value).lower()
-    if name == "onOffStatus":
-        return {"0": "false", "1": "true"}.get(normalized, normalized)
-    return normalized
-
-
-@dataclass
-class _CommandReadback:
-    """Track one outstanding power/mode confirmation per device."""
-
-    expected: dict[str, str]
-    confirmed: set[str] = field(default_factory=set)
-    push_revision: int = 0
-    task: asyncio.Task[None] | None = None
-
-    def observe(self, attrs: list[dict]) -> bool:
-        """Confirm only values explicitly reported after the command was sent."""
-        for attr in attrs:
-            if not isinstance(attr, dict):
-                continue
-            name = attr.get("name")
-            if not isinstance(name, str) or name not in self.expected or "value" not in attr:
-                continue
-            if _command_value(name, attr["value"]) == self.expected[name]:
-                self.confirmed.add(name)
-            else:
-                self.confirmed.discard(name)
-        return self.expected.keys() <= self.confirmed
 
 
 class HaierCoordinator:
@@ -130,7 +93,6 @@ class HaierCoordinator:
         self._ws_lock = asyncio.Lock()
         # Set by async_stop; background loops check it and exit on teardown.
         self._stopped = False
-        self._command_readbacks: dict[str, _CommandReadback] = {}
         # Monotonic time of the last token-driven reconnect. Debounces
         # reconnects to at most one per WS_RECONNECT_MIN_INTERVAL so a burst of
         # token refreshes cannot become a burst of reconnects.
@@ -674,14 +636,7 @@ class HaierCoordinator:
                 # HaierDevice stays agnostic of how the cloud packs updates.
                 args = first_json.get("args") or {}
                 attrs = args.get("attributes") if isinstance(args, dict) else None
-                updates = list(attrs or [])
-                device.async_on_message({"data": updates})
-                if (pending := self._command_readbacks.get(device_id)) is not None:
-                    pending.push_revision += 1
-                    if pending.observe(updates):
-                        self._command_readbacks.pop(device_id)
-                        if pending.task is not None:
-                            pending.task.cancel()
+                device.async_on_message({"data": list(attrs or [])})
                 self._notify_listeners()
                 _LOGGER.debug("Updated device %s attributes", device_id)
             else:
@@ -738,12 +693,6 @@ class HaierCoordinator:
                 {"deviceId": device_id, "index": idx, "cmdArgs": {param_name: str(value)}}
             )
 
-        # Register before the socket send so a very fast push can confirm the
-        # command. The fallback itself only starts after a successful send.
-        previous = self._command_readbacks.get(device_id)
-        previous_expected = dict(previous.expected) if previous is not None else {}
-        pending = self._prepare_command_readback(device_id, commands, previous)
-        sent = False
         try:
             cmd_sn = await self._ws_client.send_command(cmd_list)
             if cmd_sn is None:
@@ -753,100 +702,7 @@ class HaierCoordinator:
             _LOGGER.exception("Error sending command to device %s", device_id)
             return False
         else:
-            sent = True
             return True
-        finally:
-            if pending is not None and self._command_readbacks.get(device_id) is pending:
-                if not sent:
-                    # A failed new send must not erase a previously sent command.
-                    pending.expected = previous_expected
-                    pending.confirmed.clear()
-                if not pending.expected or self._stopped:
-                    self._command_readbacks.pop(device_id, None)
-                else:
-                    pending.task = self._hass.async_create_background_task(
-                        self._readback_command(device_id, pending),
-                        "haier_command_readback",
-                    )
-
-    def _prepare_command_readback(
-        self, device_id: str, commands: dict, previous: _CommandReadback | None
-    ) -> _CommandReadback | None:
-        """Supersede the old readback and keep unconfirmed power/mode intent."""
-        if self._http_client is None or self._stopped:
-            return None
-
-        expected = dict(previous.expected) if previous is not None else {}
-        expected.update(
-            {
-                name: _command_value(name, value)
-                for name, value in commands.items()
-                if name in _POWER_MODE_ATTRIBUTES
-            }
-        )
-        if expected.get("onOffStatus") == "false":
-            # Power-off leaves operationMode unchanged on some devices.
-            expected.pop("operationMode", None)
-
-        if not expected:
-            return None
-
-        # Supersede even on a different attribute command while a readback is
-        # outstanding; the full model from an older request could be stale.
-        if previous is not None and previous.task is not None:
-            previous.task.cancel()
-        pending = _CommandReadback(expected)
-        self._command_readbacks[device_id] = pending
-        return pending
-
-    async def _readback_command(self, device_id: str, pending: _CommandReadback) -> None:
-        """Apply actual model data if the command's push confirmation is missing."""
-        try:
-            for delay in _COMMAND_READBACK_DELAYS:
-                await asyncio.sleep(delay)
-                if self._stopped or self._command_readbacks.get(device_id) is not pending:
-                    return
-                http = self._http_client
-                device = self._devices.get(device_id)
-                if http is None or device is None:
-                    return
-
-                revision = pending.push_revision
-                try:
-                    model = await http.get_device_digital_model(device_id)
-                except Exception as err:
-                    _LOGGER.debug("Command readback request failed: %s", type(err).__name__)
-                    continue
-
-                if self._stopped or self._command_readbacks.get(device_id) is not pending:
-                    return
-                if pending.push_revision != revision:
-                    # A push arrived during the request. Prefer the newer push
-                    # over this possibly stale snapshot; retry only if needed.
-                    continue
-
-                if isinstance(model, list):
-                    attrs = model
-                elif isinstance(model, dict):
-                    attrs = model.get("attributes")
-                    if not attrs and isinstance(data := model.get("data"), dict):
-                        attrs = data.get("attributes")
-                else:
-                    attrs = None
-                if not isinstance(attrs, list) or not attrs:
-                    continue
-
-                device.async_on_message({"data": attrs})
-                confirmed = pending.observe(attrs)
-                self._notify_listeners()
-                if confirmed:
-                    _LOGGER.debug("Command state confirmed by digital model readback")
-                    return
-
-            _LOGGER.debug("Power/mode command not confirmed by digital model readback")
-        finally:
-            if self._command_readbacks.get(device_id) is pending:
-                self._command_readbacks.pop(device_id, None)
 
     async def _connect(self) -> None:
         """Connect to WebSocket server with retry logic."""
@@ -1054,15 +910,6 @@ class HaierCoordinator:
         # against a torn-down coordinator. Pending merged commands are
         # discarded (acceptable per design).
         self._command_debouncer.async_cancel()
-
-        # Cancel readbacks before closing the HTTP client.
-        readbacks = list(self._command_readbacks.values())
-        self._command_readbacks.clear()
-        tasks = [pending.task for pending in readbacks if pending.task is not None]
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
 
         # Cancel reconnect task first (may be blocked on connect();
         # use a short timeout so the caller is never stuck waiting).
